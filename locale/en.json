@@ -1,0 +1,9 @@
+{
+  "meta": {
+    "title": "OnlyOffice Document Service (dsh-OnlyOffice)",
+    "description": "OnlyOffice document capability bridge: six office_* AI tools (status / open for editing / convert / read text / forcesave / generate), a local document service (127.0.0.1:3310) and a right-sidebar Documents page; the plugin also installs, uninstalls and cleans up the OnlyOffice Document Server itself (optional install location, SHA-256 + Authenticode verification, installer cache). Originally a DSH-Desktop built-in capability, now standalone."
+  },
+  "nav": {
+    "label": "OnlyOffice Document Service"
+  }
+}

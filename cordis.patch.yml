@@ -1,0 +1,25 @@
+# dsh-OnlyOffice —— Cordis 组合补丁
+#
+# 只有一个 patch 块，只 insert 自己的行，不覆盖任何已存在的行。
+#
+# config 留空 = 使用插件自管设置 <DSH_HOME>/dsh-onlyoffice/plugin-settings.json
+# （设置页「安装 OnlyOffice」写进去的 jwtSecret / installDir / docserverUrl / docPort）。
+# 也可在此显式指定（优先级高于设置文件）：
+#   docserverUrl  ← http://127.0.0.1:<docserverPort>
+#   jwtSecret     ← 与 local.json 里 services.CoAuthoring.secret.*.string 一致的那个密钥
+#   docPort       ← 文档服务端口（默认 3310）
+#   workspaceDir  ← 文档落盘目录（默认 %USERPROFILE%\Documents\DSH-Office）
+# 留空时插件不会崩，而是安静地不注册任何工具 —— 「没装 OnlyOffice」不该让 DSH 起不来。
+- insert:
+    - id: dsh-onlyoffice
+      name: 'dsh-onlyoffice'
+      displayName: OnlyOffice 文档服务（dsh-OnlyOffice）
+      config:
+        docserverUrl: ''
+        jwtSecret: ''
+        docPort: 3310
+        workspaceDir: ''
+        docserverPort: 8080
+        installerCacheDir: ''
+        settingsDir: ''
+        failOnStartupError: false

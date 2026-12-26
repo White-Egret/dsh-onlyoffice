@@ -1,0 +1,62 @@
+{
+  "name": "dsh-onlyoffice",
+  "version": "1.0.3",
+  "description": "OnlyOffice 文档能力桥接（独立插件版）：六个 office_* 工具（status / open / convert / read_text / forcesave / generate）+ 本地文档服务 127.0.0.1:3310 + 右侧栏「文档（OnlyOffice）」页。原为 White-Egret/DSH-Desktop 自带能力，现独立打包；插件内置 OnlyOffice Document Server 一键安装/卸载（可选安装位置、SHA-256 校验、安装包缓存）。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "lib/*.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "README.en.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime"
+      ]
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "onlyoffice",
+    "office",
+    "docx",
+    "pptx",
+    "xlsx"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/White-Egret/dsh-OnlyOffice.git"
+  },
+  "homepage": "https://github.com/White-Egret/dsh-OnlyOffice#readme",
+  "bugs": {
+    "url": "https://github.com/White-Egret/dsh-OnlyOffice/issues"
+  },
+  "license": "MIT",
+  "scripts": {
+    "selftest": "node -e \"process.env.DSH_ONLYOFFICE_SELFTEST='1';import('./index.js')\"",
+    "selftest:all": "npm run selftest && node scripts/selftest-core.mjs && node scripts/selftest-locale.mjs && node scripts/selftest-boot.mjs && node scripts/selftest-fixes.mjs && node scripts/selftest-1.0.2.mjs && node scripts/selftest-1.0.3.mjs && node scripts/selftest-identity.mjs"
+  }
+}
