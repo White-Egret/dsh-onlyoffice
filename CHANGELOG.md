@@ -4,6 +4,15 @@ All notable changes to `dsh-onlyoffice` (formerly `dsh-OnlyOffice`) are recorded
 
 中文版本见下半部分。
 
+## [1.0.4] — 2026-12-26
+
+### Changed
+
+- **README now points at the published npm package.** Both language versions list `dsh plugin --profile <name> add dsh-onlyoffice` as the recommended install, link the npm package page, and update the tarball example to `dsh-onlyoffice-1.0.4.tgz`. The "not published yet" note is gone.
+- No runtime code changed; `package.json` and `index.js` `PKG_VERSION` moved together to 1.0.4 so npm shows the corrected README.
+
+---
+
 ## [1.0.3] — 2026-12-25
 
 ### Fixed
@@ -73,6 +82,15 @@ Two more guards: only an OnlyOffice **this plugin** installed is removed (`insta
 ---
 
 # 更新记录（中文）
+
+## [1.0.4] — 2026-12-26
+
+### 变更
+
+- **README 改为指向已发布的 npm 包**：中英两份都把 `dsh plugin --profile <name> add dsh-onlyoffice` 列为推荐安装方式，附 npm 包主页链接，tarball 示例更新为 `dsh-onlyoffice-1.0.4.tgz`；删掉了「尚未发布」的说明。
+- 运行时代码无改动；`package.json` 与 `index.js` 的 `PKG_VERSION` 一同步到 1.0.4，让 npm 展示修正后的 README。
+
+---
 
 ## [1.0.3] — 2026-12-25
 

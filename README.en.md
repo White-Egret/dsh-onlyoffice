@@ -27,7 +27,15 @@ There is also a **local document service** (127.0.0.1:3310, port configurable): 
 dsh plugin --profile <name> add <dir|tarball|package-name>
 ```
 
-### From GitHub (recommended)
+### From npm (recommended)
+
+```sh
+dsh plugin --profile <name> add dsh-onlyoffice
+```
+
+Package page: <https://www.npmjs.com/package/dsh-onlyoffice>
+
+### From GitHub
 
 ```sh
 # pin a commit (recommended: reproducible)
@@ -40,7 +48,7 @@ dsh plugin --profile <name> add github:White-Egret/dsh-OnlyOffice
 ### From a tarball
 
 ```sh
-dsh plugin --profile <name> add ./dsh-onlyoffice-1.0.3.tgz
+dsh plugin --profile <name> add ./dsh-onlyoffice-1.0.4.tgz
 ```
 
 ### From a local directory (development)
@@ -48,8 +56,6 @@ dsh plugin --profile <name> add ./dsh-onlyoffice-1.0.3.tgz
 ```sh
 dsh plugin --profile <name> add D:\path\to\dsh-OnlyOffice
 ```
-
-> **npm**: not published yet; the package name is `dsh-onlyoffice` (all-lowercase, valid on npm, currently unclaimed). Once published, install it with `dsh plugin --profile <name> add dsh-onlyoffice`.
 
 ## First use: install the OnlyOffice Document Server
 

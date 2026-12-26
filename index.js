@@ -57,7 +57,7 @@ import {
 } from './lib/office-install.js'
 
 const PKG_NAME = 'dsh-onlyoffice'
-const PKG_VERSION = '1.0.3'
+const PKG_VERSION = '1.0.4'
 
 const LOG_PREFIX = '[dsh-onlyoffice]'
 /** 文件/编辑器链接有效期：12 小时，够一次工作会话。 */

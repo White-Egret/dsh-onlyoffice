@@ -27,7 +27,15 @@ English version: [README.en.md](./README.en.md)
 dsh plugin --profile <name> add <目录|tarball|包名>
 ```
 
-### 从 GitHub 安装（推荐）
+### 从 npm 安装（推荐）
+
+```sh
+dsh plugin --profile <name> add dsh-onlyoffice
+```
+
+包主页：<https://www.npmjs.com/package/dsh-onlyoffice>
+
+### 从 GitHub 安装
 
 ```sh
 # 钉到某个 commit（推荐：可复现）
@@ -40,7 +48,7 @@ dsh plugin --profile <name> add github:White-Egret/dsh-OnlyOffice
 ### 从 tarball 安装
 
 ```sh
-dsh plugin --profile <name> add ./dsh-onlyoffice-1.0.3.tgz
+dsh plugin --profile <name> add ./dsh-onlyoffice-1.0.4.tgz
 ```
 
 ### 从本地目录安装（开发用）
@@ -48,8 +56,6 @@ dsh plugin --profile <name> add ./dsh-onlyoffice-1.0.3.tgz
 ```sh
 dsh plugin --profile <name> add D:\path\to\dsh-OnlyOffice
 ```
-
-> **npm**：尚未发布；发布后的包名为 `dsh-onlyoffice`（全小写，符合 npm 命名规则，目前未被占用）。发布后可用 `dsh plugin --profile <name> add dsh-onlyoffice` 安装。
 
 ## 首次使用：装 OnlyOffice Document Server
 
