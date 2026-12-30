@@ -60,7 +60,7 @@ assert.ok(calls.routes.includes('/dsh-onlyoffice/install'))
 assert.equal(calls.tools.length, 0, '没有 jwtSecret 时应该安静降级、不注册工具')
 await ctx._dispose()
 
-// ---- 有 jwtSecret 时应注册 6 个工具 ----
+// ---- 有 jwtSecret 时应注册 15 个工具（旧 6 个 + Step 3 的快照/软锁 6 个 + Step 5 结构工具 3 个） ----
 const calls2 = { tools: [], routes: [] }
 const ctx2 = makeCtx({
   logger: { info: () => {}, warn: () => {}, error: () => {} },
@@ -70,7 +70,7 @@ const ctx2 = makeCtx({
 })
 apply(ctx2, { jwtSecret: 'test-secret', settingsDir: path.join(dir, 'dsh-onlyoffice2'), docPort: 3517 })
 await ctx2._effects[0]
-assert.deepEqual([...calls2.tools].sort(), ['office_convert', 'office_forcesave', 'office_generate', 'office_open', 'office_read_text', 'office_status'])
+assert.deepEqual([...calls2.tools].sort(), ['office_convert', 'office_forcesave', 'office_generate', 'office_lock', 'office_lock_status', 'office_merge_docs', 'office_open', 'office_read_text', 'office_restore_snapshot', 'office_set_header_footer', 'office_snapshot', 'office_snapshot_list', 'office_split_doc', 'office_status', 'office_unlock'])
 await ctx2._dispose()
 
 rmSync(dir, { recursive: true, force: true })

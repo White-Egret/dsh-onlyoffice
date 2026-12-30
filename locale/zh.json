@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "OnlyOffice 文档服务（dsh-OnlyOffice）",
-    "description": "OnlyOffice 文档能力桥接：六个 office_* AI 工具（状态 / 打开编辑 / 转换 / 读文本 / 强制保存 / 生成）+ 本地文档服务（127.0.0.1:3310）+ 右侧栏「文档」页；插件内置 OnlyOffice Document Server 一键安装 / 卸载 / 清扫（可选安装位置、SHA-256 + Authenticode 校验、安装包缓存）。原为 DSH-Desktop 自带能力，现独立打包。"
+    "description": "OnlyOffice 文档能力桥接：十五个 office_* AI 工具（状态 / 打开编辑 / 转换 / 读文本 / 强制保存 / 生成 + 版本快照 / 快照列表 / 回滚 / 加锁 / 解锁 / 锁状态 + 离线页眉页脚 / 合并文档 / 拆分文档）+ 本地文档服务（127.0.0.1:3310）+ 右侧栏「文档」页；插件内置 OnlyOffice Document Server 一键安装 / 卸载 / 清扫（可选安装位置、SHA-256 + Authenticode 校验、安装包缓存）。原为 DSH-Desktop 自带能力，现独立打包。"
   },
   "nav": {
     "label": "OnlyOffice 文档服务"

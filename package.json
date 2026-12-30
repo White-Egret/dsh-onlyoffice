@@ -1,7 +1,7 @@
 {
   "name": "dsh-onlyoffice",
-  "version": "1.0.4",
-  "description": "OnlyOffice 文档能力桥接（独立插件版）：六个 office_* 工具（status / open / convert / read_text / forcesave / generate）+ 本地文档服务 127.0.0.1:3310 + 右侧栏「文档（OnlyOffice）」页。原为 White-Egret/DSH-Desktop 自带能力，现独立打包；插件内置 OnlyOffice Document Server 一键安装/卸载（可选安装位置、SHA-256 校验、安装包缓存）。",
+  "version": "1.2.2",
+  "description": "OnlyOffice 文档能力桥接（独立插件版）：十五个 office_* 工具（status / open / convert / read_text / forcesave / generate + 版本快照 / 快照列表 / 回滚 / 加锁 / 解锁 / 锁状态 + 离线页眉页脚 / 合并文档 / 拆分文档）+ 本地文档服务 127.0.0.1:3310 + 右侧栏「文档（OnlyOffice）」页。原为 White-Egret/DSH-Desktop 自带能力，现独立打包；插件内置 OnlyOffice Document Server 一键安装/卸载（可选安装位置、SHA-256 校验、安装包缓存）。",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -14,15 +14,17 @@
     "index.js",
     "client.js",
     "lib/*.js",
+    "lib/vendor/**",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
     "README.md",
     "README.en.md",
-    "LICENSE"
+    "LICENSE",
+    "THIRD-PARTY-NOTICES.md"
   ],
   "engines": {
-    "dsh": "^0.3.0-rc.4"
+    "dsh": ">=0.2.0 <0.5.0"
   },
   "dsh": {
     "bundle": {
@@ -56,7 +58,8 @@
   },
   "license": "MIT",
   "scripts": {
+    "test": "node tests/run.mjs",
     "selftest": "node -e \"process.env.DSH_ONLYOFFICE_SELFTEST='1';import('./index.js')\"",
-    "selftest:all": "npm run selftest && node scripts/selftest-core.mjs && node scripts/selftest-locale.mjs && node scripts/selftest-boot.mjs && node scripts/selftest-fixes.mjs && node scripts/selftest-1.0.2.mjs && node scripts/selftest-1.0.3.mjs && node scripts/selftest-identity.mjs"
+    "selftest:all": "npm run selftest && node scripts/selftest-core.mjs && node scripts/selftest-locale.mjs && node scripts/selftest-boot.mjs && node scripts/selftest-fixes.mjs && node scripts/selftest-1.0.2.mjs && node scripts/selftest-1.0.3.mjs && node scripts/selftest-identity.mjs && node tests/selftest-step1.mjs && node tests/selftest-step2.mjs && node tests/selftest-runner-stage.mjs && node tests/selftest-step3.mjs"
   }
 }

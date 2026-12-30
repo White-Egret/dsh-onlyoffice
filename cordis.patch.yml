@@ -9,6 +9,8 @@
 #   jwtSecret     ← 与 local.json 里 services.CoAuthoring.secret.*.string 一致的那个密钥
 #   docPort       ← 文档服务端口（默认 3310）
 #   workspaceDir  ← 文档落盘目录（默认 %USERPROFILE%\Documents\DSH-Office）
+#   callbackAuth  ← 保存回调验签：jwt（默认，必须带与 jwtSecret 一致的 HS256 JWT）/ off（不验签，仅当 DS 自己关了 JWT 时兜底）
+#   maxAutoSnapshots ← 每文档保留的自动快照份数（默认 20；0 = 关闭「保存回调前自动快照」；手工快照不淘汰）
 # 留空时插件不会崩，而是安静地不注册任何工具 —— 「没装 OnlyOffice」不该让 DSH 起不来。
 - insert:
     - id: dsh-onlyoffice
@@ -23,3 +25,5 @@
         installerCacheDir: ''
         settingsDir: ''
         failOnStartupError: false
+        callbackAuth: jwt
+        maxAutoSnapshots: 20

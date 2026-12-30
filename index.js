@@ -15,8 +15,12 @@
 //        POST /upload?name=…      上传到文档目录
 //        GET  /status             健康摘要
 //        POST /browse?path=…      用系统默认浏览器打开该文档
-//   ② 注册六个 AI 工具：office_status / office_open / office_convert /
-//      office_read_text / office_forcesave / office_generate
+//   ② 注册十五个 AI 工具：office_status / office_open / office_convert /
+//      office_read_text / office_forcesave / office_generate，
+//      以及离线的版本快照与软锁：office_snapshot / office_snapshot_list /
+//      office_restore_snapshot / office_lock / office_unlock / office_lock_status，
+//      以及离线的 OOXML 结构工具（v1.2.0）：office_set_header_footer /
+//      office_merge_docs / office_split_doc
 //   ③ 设置页 HTTP 路由（/dsh-onlyoffice/*）：状态 / 任务 / 安装 / 卸载 / 清扫 /
 //      安装位置 / 浏览目录
 //
@@ -32,7 +36,7 @@ import { execFile, spawn } from 'node:child_process'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import {
   appendFileSync, copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync,
-  readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync,
+  readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
@@ -55,9 +59,13 @@ import {
   uninstallOnlyOffice,
   validateOfficeInstallDir,
 } from './lib/office-install.js'
+import { loadSessions, newSessionKey, saveSessions } from './lib/session-store.js'
+import { acquireLock, assertWritable, lockNoticeFor, lockOf, readLocks, releaseLock } from './lib/locks.js'
+import { createSnapshot, docIdOf, listSnapshots, pruneAutoSnapshots, restoreSnapshot } from './lib/snapshots.js'
+import { mergeDocsTool, setHeaderFooterTool, splitDocTool } from './lib/office-doc-tools.js'
 
 const PKG_NAME = 'dsh-onlyoffice'
-const PKG_VERSION = '1.0.4'
+const PKG_VERSION = '1.2.2'
 
 const LOG_PREFIX = '[dsh-onlyoffice]'
 /** 文件/编辑器链接有效期：12 小时，够一次工作会话。 */
@@ -145,28 +153,124 @@ function verifyToken(secret, token) {
 }
 
 /** Document Server 的 JWT：header.payload.HS256。 */
-function signJwt(secret, payload) {
+export function signJwt(secret, payload) {
   const h = b64url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }))
   const p = b64url(JSON.stringify(payload))
   const sig = createHmac('sha256', secret).update(`${h}.${p}`).digest('base64url')
   return `${h}.${p}.${sig}`
 }
 
-/** 后缀 → documentType；不认识的按 word 处理（DS 自己会拒）。 */
-function docTypeFor(ext) {
-  return DOC_TYPES[String(ext || '').toLowerCase()] || 'word'
+/**
+ * 校验 Document Server 发来的 HS256 JWT（保存回调）。失败返回 undefined，不抛。
+ * 只认 alg === 'HS256'（严格大小写）。payload.exp 若为有限数字则校验是否过期
+ * （允许 60 s 时钟容差，与 DS outbox verifyOptions.clockTolerance 对齐；exp 单位秒）；
+ * 不带 exp 或 exp 不是有限数字 → 照旧通过（DS 回调一般带 exp，编辑器 config token 不一定带）。
+ * 与上面编辑器宿主页的不透明 HMAC 令牌（issueToken/verifyToken）是两套东西，不要混用。
+ */
+const JWT_CLOCK_TOLERANCE_MS = 60_000
+
+export function verifyJwt(token, secret) {
+  if (typeof token !== 'string' || typeof secret !== 'string' || !secret) return undefined
+  const parts = token.split('.')
+  if (parts.length !== 3) return undefined
+  const [h, p, sig] = parts
+  if (!h || !p || !sig) return undefined
+  try {
+    const header = JSON.parse(Buffer.from(h, 'base64url').toString('utf8'))
+    if (!header || typeof header !== 'object' || Array.isArray(header) || header.alg !== 'HS256') return undefined
+    const want = createHmac('sha256', secret).update(`${h}.${p}`).digest('base64url')
+    if (sig.length !== want.length || !timingSafeEqual(Buffer.from(sig), Buffer.from(want))) return undefined
+    const payload = JSON.parse(Buffer.from(p, 'base64url').toString('utf8'))
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return undefined
+    if (typeof payload.exp === 'number' && Number.isFinite(payload.exp)) {
+      // exp 单位是秒；与 DS outbox 的 60 s 时钟容差一致
+      if (payload.exp * 1000 + JWT_CLOCK_TOLERANCE_MS < Date.now()) return undefined
+    }
+    return payload
+  } catch {
+    return undefined
+  }
 }
 
 /**
- * document.key：同一次「打开」在服务端是同一个编辑器缓存，保存后必须换新值，
- * 否则重开会命中旧缓存、表现为「版本已变化」或内容不更新。
+ * 从回调请求取 token 并验签：Authorization 头（剥 "Bearer "）优先，其次 body.token。
+ * 返回 payload | undefined。不读 query 里的 token（减少泄漏面）；不在这里做 Origin 检查
+ * （DS 服务端到服务端的回调不带 Origin/Referer）。
  */
-function computeDocKey(absPath, opens) {
-  const st = statSync(absPath)
-  return createHash('sha256')
-    .update(`${absPath}|${st.mtimeMs}|${st.size}|${opens}`)
-    .digest('hex')
-    .slice(0, 20)
+export function extractRequestToken(req, body, secret) {
+  const raw = req && req.headers ? req.headers.authorization : undefined
+  const auth = Array.isArray(raw) ? raw[0] : raw
+  if (typeof auth === 'string') {
+    const t = auth.replace(/^\s*Bearer\s+/i, '').trim()
+    if (t) return verifyJwt(t, secret)
+  }
+  if (body && typeof body === 'object' && typeof body.token === 'string' && body.token) {
+    return verifyJwt(body.token, secret)
+  }
+  return undefined
+}
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost'])
+/** DSH 桌面端主界面精确 Origin（protocol.handle 加载的 app 页；shell 欢迎页不在内）。 */
+const DESKTOP_APP_ORIGIN = 'dsh-app://app'
+
+function isLoopbackHttpUrl(raw) {
+  try {
+    const u = new URL(raw)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
+    return LOOPBACK_HOSTS.has(String(u.hostname || '').toLowerCase())
+  } catch {
+    return false
+  }
+}
+
+function isDesktopAppUrl(raw) {
+  try {
+    const u = new URL(String(raw || ''))
+    return u.protocol === 'dsh-app:' && u.hostname === 'app' && !u.username && !u.password
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 3310 端口的 /open /browse /upload 是否有可信来源。
+ *   · sec-fetch-site: cross-site → 拒（即使没有 Origin/Referer，覆盖 <img> 之类跨站 GET）；
+ *   · 有 Origin → 必须是 http(s) 且 hostname 为本机回环（任意端口，DSH 3080 跨源调用放行）；
+ *     或精确的桌面端主界面 Origin `dsh-app://app`（自定义协议到 http 会被浏览器标为 cross-site，
+ *     但 Origin 头由浏览器生成、页面 JS 无法伪造）；
+ *   · 否则有 Referer → 同规则；
+ *   · 两者都没有 → 放行（服务器/脚本/curl 调用）。
+ * 注意：不拒绝 sec-fetch-site: same-site —— 3080 → 3310 是 same-site 跨端口。
+ */
+export function isTrustedDocRequest(req) {
+  const h = req && req.headers ? req.headers : {}
+  const site = typeof h['sec-fetch-site'] === 'string' ? h['sec-fetch-site'].trim().toLowerCase() : ''
+  const origin = typeof h.origin === 'string' ? h.origin.trim() : ''
+  if (origin === DESKTOP_APP_ORIGIN) return true
+  if (site === 'cross-site') return false
+  if (origin) return isLoopbackHttpUrl(origin)
+  const referer = typeof h.referer === 'string' ? h.referer.trim() : ''
+  if (referer) return isLoopbackHttpUrl(referer) || isDesktopAppUrl(referer)
+  return true
+}
+
+/** 回调 status → 中文说明（写进 last-callback.json 的 statusText）。 */
+function callbackStatusText(status) {
+  const map = {
+    1: '文档被打开（仅通知）',
+    2: '文档已就绪保存，可以下载',
+    3: '保存出错',
+    4: '文档被无改动关闭',
+    6: '强制保存（force save）',
+    7: '强制保存出错',
+  }
+  return map[status] || `未知状态 ${status}`
+}
+
+/** 后缀 → documentType；不认识的按 word 处理（DS 自己会拒）。 */
+function docTypeFor(ext) {
+  return DOC_TYPES[String(ext || '').toLowerCase()] || 'word'
 }
 
 /** 断言路径是存在的普通文件，返回绝对路径。 */
@@ -456,22 +560,124 @@ export function apply(ctx, config = {}) {
     const secret = conf.secret
     const wantedPort = conf.docPort
     const docsDir = conf.workspaceDir
+    const settingsDir = conf.settingsDir || ''
+    // 只有显式 'off' 才关闭验签（不区分大小写）；其它任何值（含缺省）都按 jwt。
+    const callbackAuth = str(conf.callbackAuth).toLowerCase() === 'off' ? 'off' : 'jwt'
+    // 每文档保留的自动快照份数（默认 20）。0 = 关闭「保存回调前自动快照」；非数字/负数 → 20。
+    const maxAutoRaw = Number(conf.maxAutoSnapshots)
+    const maxAutoSnapshots = (conf.maxAutoSnapshots !== undefined && conf.maxAutoSnapshots !== null && conf.maxAutoSnapshots !== ''
+      && Number.isFinite(maxAutoRaw) && maxAutoRaw >= 0) ? Math.floor(maxAutoRaw) : 20
     let actualPort = wantedPort
     const baseUrlFor = (port) => `http://127.0.0.1:${port}`
     const log = (level, msg) => logRaw(level === 'warn' ? 'WARN' : level === 'error' ? 'ERROR' : 'INFO', msg)
 
-    /** @type {Map<string, { id: string, path: string, opens: number, name: string, openedAt: number }>} */
+    /**
+     * 编辑会话表：docId（sha256(绝对路径) 前 16 位）→ entry。
+     * entry = { id, path, name, key, generation, renderCount, openedAt, savedAt, lastStatus, keyIssuedAt }
+     * key 是每次 open / 再次渲染时新生成的随机 32 位 hex（newSessionKey）；保存回调不换 key。
+     * @type {Map<string, { id: string, path: string, name: string, key: string, generation: number, renderCount: number, openedAt: number|null, savedAt: number|null, lastStatus: number|null, keyIssuedAt: number }>}
+     */
     const docs = new Map()
     let server = null
 
-    function registerDoc(absPath) {
+    // ---- 编辑会话恢复：<settingsDir>/doc-sessions.json → docs（坏文件按空会话启动并 warn，不抛） ----
+    {
+      const restored = loadSessions(settingsDir)
+      for (const [id, entry] of Object.entries(restored)) docs.set(id, entry)
+      const sessionsFile = settingsDir ? path.join(settingsDir, 'doc-sessions.json') : ''
+      if (sessionsFile && existsSync(sessionsFile) && docs.size === 0) {
+        // 区分「合法的空会话文件」与「解析失败的坏文件」：后者打 warn
+        let ok = false
+        try {
+          const raw = JSON.parse(readFileSync(sessionsFile, 'utf8'))
+          ok = !!raw && typeof raw === 'object' && !Array.isArray(raw) && raw.version === 1 && !!raw.docs && typeof raw.docs === 'object' && !Array.isArray(raw.docs)
+        } catch { ok = false }
+        if (!ok) log('warn', 'doc-sessions.json 无法解析，按空会话启动（旧编辑页的保存回调会被当作 unknown document）')
+      }
+      if (docs.size > 0) log('info', `已从 doc-sessions.json 恢复 ${docs.size} 个编辑会话`)
+    }
+
+    /** 把当前会话表原子写盘（失败只 warn，不反噬业务）。 */
+    function persist() {
+      try { saveSessions(settingsDir, docs) } catch (e) { log('warn', `写 doc-sessions.json 失败：${e?.message || e}`) }
+    }
+
+    // ---- lastCallback：最近一次验签通过的回调（持久到 <settingsDir>/last-callback.json） ----
+    // 启动时从文件恢复（重载/重启后仍能看到最近一次回调）；读不到或坏 JSON → null，不抛。
+    const lastCallbackFile = settingsDir ? path.join(settingsDir, 'last-callback.json') : ''
+    let lastCallback = null
+    if (lastCallbackFile) {
+      try {
+        const parsed = JSON.parse(readFileSync(lastCallbackFile, 'utf8'))
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) lastCallback = parsed
+      } catch { lastCallback = null }
+    }
+
+    /**
+     * 记录一次回调结果到内存与磁盘。只存排障需要的字段：绝不写入 token / Authorization / secret。
+     * 写盘失败只 log warn，不影响回调响应。
+     */
+    function recordCallback(fields) {
+      const rec = {
+        at: new Date().toISOString(),
+        docId: String(fields.docId ?? ''),
+        key: fields.key ? String(fields.key).slice(0, 32) : '',
+        status: fields.status,
+        statusText: fields.statusText || callbackStatusText(fields.status),
+        userdata: fields.userdata ?? null,
+        url: fields.url ?? null,
+        error: fields.error ?? null,
+        saved: !!fields.saved,
+        auth: callbackAuth,
+        // Step 3：仅保存成功且该文档当前被软锁时是一段中文提示，否则 null。软锁不拒收用户保存。
+        lockNotice: fields.lockNotice ?? null,
+      }
+      lastCallback = rec
+      if (!lastCallbackFile) return rec
+      try {
+        mkdirSync(settingsDir, { recursive: true })
+        writeFileSync(lastCallbackFile, JSON.stringify(rec, null, 2), 'utf8')
+      } catch (e) {
+        log('warn', `写 last-callback.json 失败：${e?.message || e}`)
+      }
+      return rec
+    }
+
+    /**
+     * 确保文档已登记（不生成新 key、不覆盖已有 key）。只给 listDocs 扫描新文件与 openDoc 内部用。
+     * 已存在：只把 name 同步为当前文件名，其它字段原样；不存在：新建空 key 的条目并持久化。
+     */
+    function ensureDoc(absPath) {
       const id = createHash('sha256').update(absPath).digest('hex').slice(0, 16)
       const prev = docs.get(id)
+      if (prev) {
+        const name = path.basename(absPath)
+        if (prev.name !== name) { prev.name = name; persist() }
+        return prev
+      }
       const entry = {
         id, path: absPath, name: path.basename(absPath),
-        opens: prev ? prev.opens + 1 : 1, openedAt: Date.now(),
+        key: '', generation: 0, renderCount: 0, openedAt: Date.now(), savedAt: null, lastStatus: null, keyIssuedAt: 0,
       }
       docs.set(id, entry)
+      persist()
+      return entry
+    }
+
+    /** 生成新一代 session key：随机 32 hex，generation+1，keyIssuedAt=now，renderCount 归零，持久化。旧 key 立即失效。 */
+    function mintKey(entry) {
+      entry.key = newSessionKey()
+      entry.generation = (Number(entry.generation) || 0) + 1
+      entry.keyIssuedAt = Date.now()
+      entry.renderCount = 0
+      persist()
+      return entry.key
+    }
+
+    /** 打开文档：确保已登记 + 换一代新 key（GET /open、POST /browse、/upload、office_open 都走这里）。 */
+    function openDoc(absPath) {
+      const entry = ensureDoc(absPath)
+      mintKey(entry)
       return entry
     }
 
@@ -487,8 +693,16 @@ export function apply(ctx, config = {}) {
 
     function renderEditorPage(entry) {
       const ext = path.extname(entry.path).slice(1).toLowerCase()
-      const key = computeDocKey(entry.path, entry.opens)
-      entry.key = key
+      // 一次渲染一代 key：openDoc 刚 mint 的 key（renderCount===0）由首次渲染沿用；
+      // 同一 editorUrl 再次 GET（刷新/重开）→ renderCount>=1 → 换新 key，旧 key 立即失效。
+      if (entry.renderCount === 0 && entry.key) {
+        entry.renderCount = 1
+      } else {
+        mintKey(entry)
+        entry.renderCount = 1
+      }
+      persist()
+      const key = entry.key
       const cfg = {
         documentType: docTypeFor(ext),
         width: '100%',
@@ -532,29 +746,110 @@ try { new DocsAPI.DocEditor('placeholder', config) } catch (e) { document.body.t
 </html>`
     }
 
+    /**
+     * 保存回调：必须通过 HS256 JWT 验签才允许写盘（callbackAuth=jwt，默认）。
+     * 写回走「同目录临时文件 → rename 原子替换」；失败回 {error:1}（旧版一律回 0，编辑器以为存上了）。
+     * 每次验签通过的回调（成功/失败/未知文档/stale key/status 1·4 等）都写入 lastCallback。
+     */
     function handleCallback(req, res, docId, sendJson) {
-      readBody(req, 4 * 1024 * 1024).then(async (buf) => {
+      // 兜底：任何分支都必须且只能回一次响应；响应可能已发出就忽略二次发送。
+      const reply = (code, obj) => { try { sendJson(code, obj) } catch { /* 已发出 */ } }
+      const run = async () => {
+        if (req.method !== 'POST') return reply(405, { error: 'method not allowed' })
+
         let body = {}
-        try { body = JSON.parse(buf.toString('utf8') || '{}') } catch { body = {} }
-        const status = body.status
-        const entry = docs.get(docId)
-        log('info', `callback doc=${docId} status=${status} url=${body.url ? '有' : '无'}${entry ? '' : '（未知文档）'}`)
-        // status: 1=编辑中 2=准备保存 3=保存出错 4=关闭无修改 6=强制保存 7=强制保存出错
-        if (entry && (status === 2 || status === 6) && typeof body.url === 'string' && body.url) {
-          try {
-            await downloadTo(body.url, entry.path)
-            entry.opens += 1
-            entry.savedAt = Date.now()
-            log('info', `已写回 ${entry.path}（${statSync(entry.path).size} bytes）`)
-          } catch (e) {
-            log('error', `写回失败 ${entry.path}：${e.message}`)
-          }
+        try {
+          const buf = await readBody(req, 4 * 1024 * 1024)
+          const text = buf.toString('utf8')
+          if (text.trim()) body = JSON.parse(text)
+          if (!body || typeof body !== 'object' || Array.isArray(body)) body = {}
+        } catch (e) {
+          const tooLarge = /超过上限/.test(String(e?.message || ''))
+          log('warn', `回调请求体无法解析 doc=${docId}：${e?.message || e}`)
+          return reply(tooLarge ? 413 : 400, { error: tooLarge ? 'body too large' : 'invalid json' })
         }
-        // 任何分支都必须回 error:0 —— 返回非 0 会让编辑器对用户弹「保存异常」
-        sendJson(200, { error: 0 })
-      }).catch((e) => {
-        log('error', `回调读取失败：${e.message}`)
-        try { sendJson(200, { error: 0 }) } catch { /* 已发出 */ }
+
+        // ---- 验签：失败 → 403，不写任何文件、不更新 lastCallback ----
+        let claims
+        if (callbackAuth === 'jwt') {
+          claims = extractRequestToken(req, body, secret)
+          if (!claims) {
+            log('warn', `回调 JWT 校验失败 doc=${docId}（检查 local.json 的 secret 与插件 jwtSecret 是否一致）`)
+            return reply(403, { error: 1, message: 'invalid token' })
+          }
+        } else {
+          claims = body
+        }
+
+        const data = (claims && typeof claims === 'object' && claims.payload && typeof claims.payload === 'object')
+          ? claims.payload : claims
+        const status = Number(data.status ?? body.status ?? 0)
+        const key = String(data.key ?? body.key ?? '')
+        const userdata = data.userdata ?? null
+        const rawUrl = (typeof data.url === 'string' && data.url) ? data.url
+          : (typeof body.url === 'string' && body.url ? body.url : '')
+        const base = { docId, key, status, userdata, url: rawUrl || null, auth: callbackAuth }
+
+        const entry = docs.get(docId)
+        if (!entry) {
+          log('warn', `回调未知文档 doc=${docId} status=${status}（可能重启后会话丢了）`)
+          recordCallback({ ...base, error: 'unknown document', saved: false })
+          // 回 error:0 避免 DS 重试风暴
+          return reply(200, { error: 0 })
+        }
+        if (key !== entry.key) {
+          log('warn', `回调 key 不匹配 doc=${docId} 收到=${key.slice(0, 12)} 当前=${String(entry.key || '').slice(0, 12)}（旧会话/不匹配，不写盘）`)
+          recordCallback({ ...base, error: 'stale key', saved: false })
+          return reply(200, { error: 0 })
+        }
+
+        // status: 1=打开通知 2=就绪可保存 3=保存出错 4=无改动关闭 6=强制保存 7=强制保存出错
+        if (status === 2 || status === 6) {
+          if (!rawUrl) {
+            log('warn', `回调缺少 content.url doc=${docId} status=${status}`)
+            recordCallback({ ...base, error: 'missing content.url', saved: false })
+            return reply(200, { error: 1 })
+          }
+          // 同目录临时文件：同一卷 → rename 原子替换。失败时原文件原样不动。
+          const tmp = path.join(path.dirname(entry.path), `.${path.basename(entry.path)}.saving-${randomBytes(4).toString('hex')}`)
+          try {
+            await downloadTo(rawUrl, tmp)
+            // Step 3 自动快照：新内容已下载到临时文件、原文件即将被覆盖 → 先给当前（旧的）原文件留一份不可变备份。
+            // 自动快照失败不阻断保存（用户内容优先），只 warn；软锁不拦用户保存。
+            if (maxAutoSnapshots > 0) {
+              try {
+                createSnapshot({ settingsDir, absPath: entry.path, docId: entry.id, auto: true, label: `保存回调前自动备份（status=${status}）` })
+                pruneAutoSnapshots(settingsDir, entry.id, maxAutoSnapshots)
+              } catch (e) {
+                log('warn', `自动快照失败（不阻断保存）：${e?.message || e}`)
+              }
+            }
+            renameSync(tmp, entry.path)
+          } catch (e) {
+            const reason = String(e?.message || e)
+            try { unlinkSync(tmp) } catch { /* 可能没写出来或已被替换 */ }
+            log('error', `写回失败 ${entry.path}：${reason}`)
+            recordCallback({ ...base, error: reason, saved: false })
+            return reply(200, { error: 1 })
+          }
+          // 保存不换 key：同一会话后续的 forcesave/自动保存继续用同一 key。只记保存结果并持久化。
+          entry.savedAt = Date.now()
+          entry.lastStatus = status
+          persist()
+          log('info', `已写回 ${entry.path}（${statSync(entry.path).size} bytes）`)
+          // 软锁是建议性的：被锁文档的保存照样写盘，只在 lastCallback.lockNotice 里提示。
+          recordCallback({ ...base, error: null, saved: true, lockNotice: lockNoticeFor(settingsDir, entry.id) })
+          return reply(200, { error: 0 })
+        }
+
+        // 其它 status（1/3/4/7/未知）：只记录 + log，不碰文件系统
+        log('info', `callback doc=${docId} status=${status}（${callbackStatusText(status)}）`)
+        recordCallback({ ...base, error: null, saved: false })
+        return reply(200, { error: 0 })
+      }
+      run().catch((e) => {
+        log('error', `回调处理异常 doc=${docId}：${e?.message || e}`)
+        reply(200, { error: 0 })
       })
     }
 
@@ -567,8 +862,8 @@ try { new DocsAPI.DocEditor('placeholder', config) } catch (e) { document.body.t
         if (!buf.length) return sendJson(400, { error: '空文件' })
         const target = uniquePath(docsDir, name)
         writeFileSync(target, buf)
-        const entry = registerDoc(target)
-        sendJson(200, { path: target, name: entry.name, editorUrl: editorUrlFor(entry), bytes: buf.length })
+        const entry = openDoc(target)
+        sendJson(200, { path: target, name: entry.name, editorUrl: editorUrlFor(entry), bytes: buf.length, key: entry.key })
       }).catch((e) => sendJson(413, { error: e.message }))
     }
 
@@ -580,7 +875,8 @@ try { new DocsAPI.DocEditor('placeholder', config) } catch (e) { document.body.t
         const st = statSync(entry.path)
         seen.add(entry.path)
         out.push({ id: entry.id, name: entry.name, path: entry.path, size: st.size, mtime: st.mtimeMs,
-          editorUrl: editorUrlFor(entry), registered: true, openedAt: entry.openedAt, savedAt: entry.savedAt || null })
+          editorUrl: editorUrlFor(entry), registered: true, openedAt: entry.openedAt, savedAt: entry.savedAt || null,
+          key: entry.key || null, generation: entry.generation || 0, lastStatus: entry.lastStatus ?? null })
       }
       try {
         for (const name of readdirSync(docsDir)) {
@@ -590,9 +886,10 @@ try { new DocsAPI.DocEditor('placeholder', config) } catch (e) { document.body.t
           let st
           try { st = statSync(abs) } catch { continue }
           if (!st.isFile()) continue
-          const entry = registerDoc(abs)
+          const entry = ensureDoc(abs)
           out.push({ id: entry.id, name, path: abs, size: st.size, mtime: st.mtimeMs,
-            editorUrl: editorUrlFor(entry), registered: true, openedAt: entry.openedAt, savedAt: null })
+            editorUrl: editorUrlFor(entry), registered: true, openedAt: entry.openedAt, savedAt: entry.savedAt || null,
+            key: entry.key || null, generation: entry.generation || 0, lastStatus: entry.lastStatus ?? null })
         }
       } catch { /* 目录读不到就不列 */ }
       out.sort((a, b) => b.mtime - a.mtime)
@@ -679,13 +976,17 @@ try { new DocsAPI.DocEditor('placeholder', config) } catch (e) { document.body.t
       server = http.createServer((req, res) => {
         const url = new URL(req.url || '/', baseUrlFor(actualPort))
         const p = url.pathname
-        // 供浏览器侧跨源调用：只放行本机来源
+        // 供浏览器侧跨源调用：放行本机回环来源与桌面端主界面 dsh-app://app
         const origin = req.headers.origin
-        if (typeof origin === 'string' && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) {
+        if (typeof origin === 'string' && (origin === DESKTOP_APP_ORIGIN || /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin))) {
           res.setHeader('Access-Control-Allow-Origin', origin)
           res.setHeader('Vary', 'Origin')
           res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
           res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
+          // Chromium Private Network Access：dsh-app 源访问 127.0.0.1 可能带私有网络预检
+          if (String(req.headers['access-control-request-private-network'] || '').toLowerCase() === 'true') {
+            res.setHeader('Access-Control-Allow-Private-Network', 'true')
+          }
         }
         if (req.method === 'OPTIONS') { res.writeHead(204).end(); return }
 
@@ -721,24 +1022,26 @@ try { new DocsAPI.DocEditor('placeholder', config) } catch (e) { document.body.t
           }
           if (p.startsWith('/callback/')) { handleCallback(req, res, p.slice('/callback/'.length), sendJson); return }
           if (p === '/open') {
+            if (!isTrustedDocRequest(req)) return sendJson(403, { error: 'untrusted origin' })
             const raw = String(url.searchParams.get('path') || '').trim()
             if (!raw) return sendJson(400, { error: 'path 不能为空' })
             const abs = path.resolve(raw)
             if (!existsSync(abs) || !statSync(abs).isFile()) return sendJson(404, { error: `文件不存在：${abs}` })
             const ext = path.extname(abs).slice(1).toLowerCase()
             if (!DOC_TYPES[ext]) return sendJson(400, { error: `不支持的扩展名 .${ext}（支持：${OFFICE_EXTS.join(', ')}）` })
-            const entry = registerDoc(abs)
-            return sendJson(200, { ok: true, id: entry.id, path: abs, name: entry.name, editorUrl: editorUrlFor(entry) })
+            const entry = openDoc(abs)
+            return sendJson(200, { ok: true, id: entry.id, path: abs, name: entry.name, editorUrl: editorUrlFor(entry), key: entry.key })
           }
           if (p === '/browse') {
             if (req.method !== 'POST') return sendJson(405, { error: '只接受 POST' })
+            if (!isTrustedDocRequest(req)) return sendJson(403, { error: 'untrusted origin' })
             const raw = String(url.searchParams.get('path') || '').trim()
             if (!raw) return sendJson(400, { error: 'path 不能为空' })
             const abs = path.resolve(raw)
             if (!existsSync(abs) || !statSync(abs).isFile()) return sendJson(404, { error: `文件不存在：${abs}` })
             const ext = path.extname(abs).slice(1).toLowerCase()
             if (!DOC_TYPES[ext]) return sendJson(400, { error: `不支持的扩展名 .${ext}（支持：${OFFICE_EXTS.join(', ')}）` })
-            const entry = registerDoc(abs)
+            const entry = openDoc(abs)
             launchBrowser(editorUrlFor(entry)).then((launched) => {
               if (!launched.ok) return sendJson(500, { error: `没能拉起默认浏览器：${launched.error}` })
               return sendJson(200, { ok: true, name: entry.name })
@@ -746,11 +1049,16 @@ try { new DocsAPI.DocEditor('placeholder', config) } catch (e) { document.body.t
             return
           }
           if (p === '/docs') return sendJson(200, { docs: listDocs(), docsDir })
-          if (p === '/upload') { handleUpload(req, res, url, sendJson); return }
+          if (p === '/upload') {
+            // 来源校验必须先于读 body / 写盘
+            if (!isTrustedDocRequest(req)) return sendJson(403, { error: 'untrusted origin' })
+            handleUpload(req, res, url, sendJson)
+            return
+          }
           if (p === '/status') {
             getText(`${docserverUrl}/healthcheck`, 8000).then((r) => {
-              sendJson(200, { docserver: docserverUrl, docserverHealthy: r.status === 200 && /true/i.test(r.text), docPort: actualPort, docsDir, registered: docs.size })
-            }).catch((e) => sendJson(200, { docserver: docserverUrl, docserverHealthy: false, error: e.message, docPort: actualPort, docsDir, registered: docs.size }))
+              sendJson(200, { docserver: docserverUrl, docserverHealthy: r.status === 200 && /true/i.test(r.text), docPort: actualPort, docsDir, registered: docs.size, lastCallback })
+            }).catch((e) => sendJson(200, { docserver: docserverUrl, docserverHealthy: false, error: e.message, docPort: actualPort, docsDir, registered: docs.size, lastCallback }))
             return
           }
           sendJson(404, { error: 'not found' })
@@ -787,10 +1095,10 @@ try { new DocsAPI.DocEditor('placeholder', config) } catch (e) { document.body.t
       tryListen(wantedPort)
     }
 
-    // ---- 六个工具（原样照搬 office-bridge-bundle） ----
-    const tool = (name, description, parameters, execute) => ({
+    // ---- 工具工厂：前六个照搬 office-bridge-bundle；Step 3 起支持显式 required（可选参数不再被当成必填） ----
+    const tool = (name, description, parameters, execute, required = Object.keys(parameters)) => ({
       name, description,
-      parameters: { type: 'object', properties: parameters, required: Object.keys(parameters) },
+      parameters: { type: 'object', properties: parameters, required },
       output: { schema: {}, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }] },
       execute,
     })
@@ -802,25 +1110,30 @@ try { new DocsAPI.DocEditor('placeholder', config) } catch (e) { document.body.t
           '查看 OnlyOffice 文档服务的状态：Document Server 是否可达、端口、文档目录、已打开文档数。排障或调用其他 office_* 工具前先跑它。',
           {}, async () => {
             const healthy = await docserverHealthy()
+            let locksCount = 0
+            try { locksCount = Object.keys(readLocks(settingsDir)).length } catch { /* ignore */ }
             return {
               ok: healthy, docserver: docserverUrl, docserverHealthy: healthy,
               docPort: actualPort, docPortConfigured: wantedPort,
               docServiceUrl: baseUrlFor(actualPort), docsDir, registeredDocs: docs.size,
-              registered: [...docs.values()].map((d) => ({ name: d.name, path: d.path, opens: d.opens })),
+              registered: [...docs.values()].map((d) => ({ name: d.name, path: d.path, key: d.key || null, generation: d.generation || 0, savedAt: d.savedAt || null, lastStatus: d.lastStatus ?? null })),
+              lastCallback: lastCallback ?? null,
+              locksCount,
               hint: healthy ? null : 'Document Server 未运行：请在 设置 → OnlyOffice 文档服务 里确认 OnlyOffice 已安装且服务在运行',
             }
           }),
         tool('office_open',
           '用 OnlyOffice 打开一个本地 Office 文档（docx/xlsx/pptx 等）进行编辑，返回可直接在浏览器打开的编辑链接。'
-          + '用户说「打开/编辑这份 Word/Excel/PPT」时用它。保存时内容会自动写回原文件。',
+          + '用户说「打开/编辑这份 Word/Excel/PPT」时用它。保存时内容会自动写回原文件。'
+          + '返回的 key 是本次编辑会话的 document.key（用于 office_forcesave）；同一 key 用于本次会话的强制保存，重新打开会换新 key。',
           { path: { type: 'string', description: '文档的本地绝对路径' } },
           async ({ path: p }) => {
             const abs = requireFile(p)
             const ext = path.extname(abs).slice(1).toLowerCase()
             if (!DOC_TYPES[ext]) throw new Error(`不支持的扩展名 .${ext}（支持：${OFFICE_EXTS.join(', ')}）`)
             await requireHealthy()
-            const entry = registerDoc(abs)
-            return { ok: true, path: abs, name: entry.name, editorUrl: editorUrlFor(entry), tip: '在浏览器打开 editorUrl 即可编辑；关闭或强制保存后内容自动写回原文件。' }
+            const entry = openDoc(abs)
+            return { ok: true, path: abs, name: entry.name, editorUrl: editorUrlFor(entry), key: entry.key, generation: entry.generation, tip: '在浏览器打开 editorUrl 即可编辑；关闭或强制保存后内容自动写回原文件。同一 key 用于本次会话的强制保存（office_forcesave）；重新打开会换新 key。' }
           }),
         tool('office_convert',
           '把一个 Office 文档转换成另一种格式（docx/xlsx/pptx → pdf/txt/csv/odt… 共 25+ 种），返回转换后文件的路径。'
@@ -849,7 +1162,7 @@ try { new DocsAPI.DocEditor('placeholder', config) } catch (e) { document.body.t
           }),
         tool('office_forcesave',
           '对一份当前正被 OnlyOffice 打开的文档执行强制保存（forcesave），把编辑中的内容立刻落盘。'
-          + 'key 来自 office_open/office_status 的返回。用户说「保存一下」「存盘」时用它。',
+          + 'key 来自 office_open/office_status 的返回（最近一次打开/渲染的会话 key；重新打开会换 key，请用最新的）。用户说「保存一下」「存盘」时用它。',
           { key: { type: 'string', description: '编辑器会话的 document.key' } },
           async ({ key }) => {
             if (!key) throw new Error('key 不能为空')
@@ -870,6 +1183,130 @@ try { new DocsAPI.DocEditor('placeholder', config) } catch (e) { document.body.t
             const out = await generateDocument(filename, script)
             return { ok: true, ...out, bytes: statSync(out.path).size }
           }),
+        // ---- Step 3：版本快照与软锁（纯本地文件/JSON 操作，离线可用；都不调 requireHealthy / Document Server） ----
+        tool('office_snapshot',
+          '给一份本地文件打一个不可变版本快照（可带 label 标签），返回 snapId。纯本地操作，不需要 Document Server 在线。'
+          + '覆盖写坏/回滚前先手工打一份；保存回调和 office_restore_snapshot 会自动打 auto 快照。手工快照不会被自动淘汰。',
+          { path: { type: 'string', description: '文档的本地绝对路径' }, label: { type: 'string', description: '可选：这次快照的标签/说明' } },
+          async ({ path: p, label }) => {
+            const abs = requireFile(p)
+            const id = docIdOf(abs)
+            const item = createSnapshot({ settingsDir, absPath: abs, docId: id, label: label === undefined || label === null ? '' : String(label), auto: false })
+            return { ok: true, path: abs, snapId: item.snapId, label: item.label, createTime: item.createTime, size: item.size, auto: false, ext: item.ext, docSnapshotCount: listSnapshots(settingsDir, id).length }
+          },
+          ['path']),
+        tool('office_snapshot_list',
+          '列出某份文档的全部版本快照（按创建顺序：最旧→最新），每项含 snapId / label / createTime / size / auto。纯本地操作，离线可用。',
+          { path: { type: 'string', description: '文档的本地绝对路径' } },
+          async ({ path: p }) => {
+            const abs = requireFile(p)
+            const items = listSnapshots(settingsDir, docIdOf(abs))
+            return { ok: true, path: abs, total: items.length, snapshots: items.map((it) => ({ snapId: it.snapId, label: it.label, createTime: it.createTime, size: it.size, auto: it.auto, ext: it.ext, order: it.order })) }
+          },
+          ['path']),
+        tool('office_restore_snapshot',
+          '把一份文档回滚到指定 snapId 的快照：会先把当前版本自动备份成一份新快照（返回 backupSnapId），再原子替换原文件。'
+          + '若该文档有编辑会话会轮换会话 key（旧编辑页失效，需重新 office_open / office_forcesave）。受软锁保护：被他人锁住时拒绝。纯本地操作，离线可用。',
+          {
+            path: { type: 'string', description: '文档的本地绝对路径' },
+            snapId: { type: 'string', description: '要回滚到的快照 id（来自 office_snapshot / office_snapshot_list 的 snapId）' },
+            lockedBy: { type: 'string', description: '可选：调用方自报的软锁持有者；只有与该文档当前软锁的 lockedBy 一致才放行' },
+          },
+          async ({ path: p, snapId, lockedBy }) => {
+            const abs = requireFile(p)
+            const id = docIdOf(abs)
+            if (typeof snapId !== 'string' || !snapId) throw new Error('snapId 不能为空')
+            assertWritable(settingsDir, id, { lockedBy })
+            const res = restoreSnapshot({ settingsDir, absPath: abs, docId: id, snapId })
+            if (maxAutoSnapshots > 0) {
+              try { pruneAutoSnapshots(settingsDir, id, maxAutoSnapshots) } catch (e) { log('warn', `淘汰自动快照失败：${e?.message || e}`) }
+            }
+            const entry = docs.get(id)
+            if (!entry) {
+              return { ok: true, path: abs, restoredSnapId: res.restoredSnapId, restoredLabel: res.restoredLabel, backupSnapId: res.backupSnapId, reopened: false, bytes: statSync(abs).size, msg: '原文件已回滚（该文档当前没有编辑会话，未轮换会话 key）；回滚前的版本已自动备份为 backupSnapId' }
+            }
+            const newKey = mintKey(entry)
+            return { ok: true, path: abs, restoredSnapId: res.restoredSnapId, restoredLabel: res.restoredLabel, backupSnapId: res.backupSnapId, reopened: true, newKey, generation: entry.generation, bytes: statSync(abs).size, msg: '原文件已回滚；旧编辑页的 key 已失效，请重新 office_open（用新 key 调 office_forcesave）' }
+          },
+          ['path', 'snapId']),
+        tool('office_lock',
+          '给一份文档加应用层软锁（lockedBy 默认 agent，可带 note），防止其他 Agent 的回滚/原地修改操作。'
+          + '软锁只拦我们自己的写原文件操作（office_restore_snapshot、office_set_header_footer 原地模式等），不拦用户在 OnlyOffice 编辑器里保存。已被锁会报错并给出当前持有人。',
+          {
+            path: { type: 'string', description: '文档的本地绝对路径' },
+            lockedBy: { type: 'string', description: "可选：锁持有人名（默认 'agent'，最多 64 字符）" },
+            note: { type: 'string', description: '可选：加锁说明（如「审核中」）' },
+          },
+          async ({ path: p, lockedBy, note }) => {
+            const abs = requireFile(p)
+            const r = acquireLock(settingsDir, docIdOf(abs), { lockedBy, note })
+            return { ok: true, path: abs, lock: r.lock }
+          },
+          ['path']),
+        tool('office_unlock',
+          '解除文档的应用层软锁。传 lockedBy 时只有当前持有人才能解；不传 lockedBy 是无条件解锁（任何调用方都可解）。',
+          {
+            path: { type: 'string', description: '文档的本地绝对路径' },
+            lockedBy: { type: 'string', description: '可选：锁持有人名；传了但不匹配当前持有人会报错，不传则无条件解锁' },
+          },
+          async ({ path: p, lockedBy }) => {
+            const abs = requireFile(p)
+            const r = releaseLock(settingsDir, docIdOf(abs), { lockedBy })
+            return { ok: true, path: abs, msg: r.unconditional ? '已无条件解锁' : `已由持有者 ${r.unlockedBy} 解锁` }
+          },
+          ['path']),
+        tool('office_lock_status',
+          '查看一份文档当前的应用层软锁：是否被锁、持有人 lockedBy、时间 lockedAt、说明 note。纯本地操作，离线可用。',
+          { path: { type: 'string', description: '文档的本地绝对路径' } },
+          async ({ path: p }) => {
+            const abs = requireFile(p)
+            const lock = lockOf(settingsDir, docIdOf(abs))
+            return { ok: true, path: abs, locked: !!lock, lock: lock || null }
+          },
+          ['path']),
+        // ---- Step 5：离线 OOXML 结构工具（不检查 DS 健康、不联网；页眉页脚原地写走快照/软锁/key 轮换） ----
+        tool('office_set_header_footer',
+          '给本地一份 Word（.docx）设置页眉、页脚和自动页码，可设置首页不同。纯本地 OOXML 改写，离线可用（不需要 Document Server）。'
+          + '默认原地修改：修改前自动打快照备份、受软锁保护、有编辑会话时轮换会话 key（需重新打开链接）；传 output 则另存为新文件，不动原文件。',
+          {
+            path: { type: 'string', description: 'Word 文档（.docx）的本地路径' },
+            header: { type: 'string', description: '可选：页眉文字（非空时替换各节 default 页眉）' },
+            footer: { type: 'string', description: '可选：页脚固定文字（可与 pageNumber 一起用）' },
+            pageNumber: { type: 'boolean', description: '可选：true 时在页脚加入自动页码（第 N 页，PAGE 域，居中）' },
+            differentFirstPage: { type: 'boolean', description: '可选：true 开启首页不同并配空白首页页眉页脚；false 关闭首页不同；不传不动原设置' },
+            output: { type: 'string', description: '可选：另存为的 .docx 新文件路径（不能覆盖已存在文件；不传则原地修改原文件）' },
+            lockedBy: { type: 'string', description: '可选：原地修改时自报的软锁持有者；与当前软锁持有人一致才放行' },
+          },
+          async (args) => setHeaderFooterTool(args || {}, {
+            settingsDir,
+            maxAutoSnapshots,
+            getSessionEntry: (id) => docs.get(id) || null,
+            rotateSession: (entry) => {
+              mintKey(entry)
+              return { key: entry.key, generation: entry.generation }
+            },
+            warn: (msg) => log('warn', msg),
+          }),
+          ['path']),
+        tool('office_merge_docs',
+          '把几份 Word（全 .docx）或几份 PPT（全 .pptx）按给定顺序合并成一份新文件。纯本地操作，离线可用（不需要 Document Server）。'
+          + '永不修改源文件、永不覆盖已有文件（默认名冲突自动顺延 -1）。注意：列表编号定义与演讲者备注/脚注等不跨文档搬运，详见返回的 notes。',
+          {
+            paths: { type: 'array', items: { type: 'string' }, description: '要合并的文件路径数组（至少 2 个，且全部 .docx 或全部 .pptx），按数组顺序拼接' },
+            output: { type: 'string', description: '可选：合并结果输出路径（扩展名须与类型一致且不能已存在；默认 <第一份名>-merged.docx/.pptx，冲突顺延）' },
+          },
+          async (args) => mergeDocsTool(args || {}),
+          ['paths']),
+        tool('office_split_doc',
+          '把一份 Word 按分节拆成多份 .docx（只有一个分节时按内容均分 2 份兜底），或把一份 PPT 按页拆成多个单页 .pptx。'
+          + '纯本地操作，离线可用（不需要 Document Server）。不修改源文件、不覆盖已有文件（默认目录/文件名冲突自动顺延）。',
+          {
+            path: { type: 'string', description: '要拆分的 .docx 或 .pptx 本地路径' },
+            mode: { type: 'string', enum: ['auto', 'section', 'slide'], description: "可选：'auto'（默认，按扩展名选 section 或 slide）/ 'section'（仅 docx）/ 'slide'（仅 pptx）" },
+            outputDir: { type: 'string', description: '可选：输出目录（默认在源文件旁新建 <原名>-parts 目录，重名顺延）' },
+          },
+          async (args) => splitDocTool(args || {}),
+          ['path']),
       ]
       for (const spec of specs) {
         try { disposers.push(ctx.tools.register(spec)) } catch (e) { log('error', `注册工具 ${spec.name} 失败：${e?.message || e}`) }
@@ -879,11 +1316,14 @@ try { new DocsAPI.DocEditor('placeholder', config) } catch (e) { document.body.t
     }
 
     startServer()
+    if (callbackAuth === 'off') {
+      log('warn', '回调验签已关闭（callbackAuth=off）：任何能访问本机端口的进程都可以伪造保存回调，仅当 Document Server 自己关了 JWT 时才这样设')
+    }
     const tools = registerTools()
     docserverHealthy().then((ok) => {
       log(ok ? 'info' : 'warn', ok
         ? `Document Server 健康检查通过（${docserverUrl}）`
-        : `Document Server 不可达（${docserverUrl}）——工具会报错，DSH 照常可用`)
+        : `Document Server 不可达（${docserverUrl}）——在线编辑/转换工具暂不可用，离线快照/软锁/合并拆分工具与 DSH 照常可用`)
     })
 
     return {
@@ -891,6 +1331,7 @@ try { new DocsAPI.DocEditor('placeholder', config) } catch (e) { document.body.t
       docsCount: () => docs.size,
       docsDir,
       toolCount: () => tools.count,
+      lastCallback: () => lastCallback,
       // 返回 Promise：等 server.close 真把端口放掉 → 重载时不会 EADDRINUSE 顺延到 3311
       stop: () => new Promise((resolve) => {
         try { tools.dispose() } catch { /* */ }
@@ -929,7 +1370,11 @@ try { new DocsAPI.DocEditor('placeholder', config) } catch (e) { document.body.t
         logRaw('WARN', `未配置 jwtSecret（${reason}）：请在 设置 → OnlyOffice 文档服务 里安装 OnlyOffice，或在插件配置里填 jwtSecret`)
         return false
       }
-      rt = startBridge({ docserverUrl: docserverUrlOf(s), secret, docPort: docPortOf(s), workspaceDir: workspaceDirOf(s) })
+      rt = startBridge({
+        docserverUrl: docserverUrlOf(s), secret, docPort: docPortOf(s), workspaceDir: workspaceDirOf(s),
+        settingsDir, callbackAuth: config.callbackAuth ?? s.callbackAuth,
+        maxAutoSnapshots: config.maxAutoSnapshots ?? s.maxAutoSnapshots,
+      })
       registeredCount = rt ? rt.toolCount() : 0
       lastStartupError = ''
       logRaw('INFO', `OnlyOffice 文档桥接已启动（${reason}）`)
@@ -954,13 +1399,25 @@ try { new DocsAPI.DocEditor('placeholder', config) } catch (e) { document.body.t
     if ((req.method || 'GET').toUpperCase() !== 'POST') { sendJson(res, 405, { error: 'method not allowed' }); return false }
     const site = String(req.headers['sec-fetch-site'] || '').toLowerCase()
     if (site && site !== 'same-origin') { sendJson(res, 403, { error: `跨站请求已拒绝（sec-fetch-site=${site}）：该接口只接受 DSH 界面的 same-origin 调用` }); return false }
-    if (!site) {
-      const host = String(req.headers.host || '').toLowerCase()
-      const origin = String(req.headers.origin || '').replace(/^https?:\/\//i, '').toLowerCase()
-      let refererHost = ''
-      try { refererHost = new URL(String(req.headers.referer || '')).host.toLowerCase() } catch { /* none */ }
-      const claims = [origin, refererHost].filter(Boolean)
-      if (claims.length === 0 || !claims.includes(host)) { sendJson(res, 403, { error: '跨站请求已拒绝：Origin/Referer 缺失或与本服务地址不符' }); return false }
+    const host = String(req.headers.host || '').toLowerCase()
+    // 请求到达这里前，宿主的 webServer 已完成 auth（默认 required）与 isTrustedApiRequest
+    // （校验 Host 为回环/受信、拒绝 sec-fetch-site=cross-site、Origin 必须与 Host 同权）。
+    // DSH 桌面端页面在 dsh-app://app 下，protocol.handle 的 forwardWebRequest 会删掉
+    // Origin / sec-fetch-site，只可能留下 Referer: dsh-app://app/，并改带宿主私有 Cookie。
+    const origin = String(req.headers.origin || '').trim()
+    if (origin) {
+      let originHost = ''
+      try { originHost = new URL(origin).host.toLowerCase() } catch { /* invalid */ }
+      if (!host || originHost !== host) { sendJson(res, 403, { error: '跨站请求已拒绝：Origin 与本服务地址不符' }); return false }
+    }
+    const referer = String(req.headers.referer || '').trim()
+    if (!origin && referer) {
+      let refererOk = false
+      try {
+        const u = new URL(referer)
+        refererOk = u.protocol === 'dsh-app:' ? u.hostname === 'app' : (!!host && u.host.toLowerCase() === host)
+      } catch { /* invalid */ }
+      if (!refererOk) { sendJson(res, 403, { error: '跨站请求已拒绝：Referer 与本服务地址不符' }); return false }
     }
     return true
   }
@@ -1002,6 +1459,7 @@ try { new DocsAPI.DocEditor('placeholder', config) } catch (e) { document.body.t
         actualPort: rt ? rt.actualPort() : null,
         docsDir: rt ? rt.docsDir : workspaceDirOf(s),
         docsCount: rt ? rt.docsCount() : 0,
+        lastCallback: rt?.lastCallback?.() ?? null,
         lastError: lastStartupError,
       },
       settings: { installDir: str(s.installDir), jwtSecretSet: !!str(s.jwtSecret) },
@@ -1167,7 +1625,13 @@ try { new DocsAPI.DocEditor('placeholder', config) } catch (e) { document.body.t
     mkdirSync(path.join(dest, 'lib'), { recursive: true })
     const pkgDir = path.dirname(fileURLToPath(import.meta.url))
     copyFileSync(path.join(pkgDir, 'index.js'), path.join(dest, 'index.js'))
-    copyFileSync(path.join(pkgDir, 'lib', 'office-install.js'), path.join(dest, 'lib', 'office-install.js'))
+    // 复制 lib/ 下全部 .js（不只 office-install.js）：index.js 顶层 import 了 lib/session-store.js，
+    // 之后还会加 lib/snapshots.js、lib/locks.js 等 —— 漏拷任何一个，脱离进程的 --cleanup-on-remove
+    // 会在模块加载期 ERR_MODULE_NOT_FOUND，插件被移除时的自动卸载就整个失效了。
+    // （2026-12-27 Step 2 引入 session-store 后踩到，已探针复现并修复；改为整目录复制防再犯。）
+    for (const f of readdirSync(path.join(pkgDir, 'lib'))) {
+      if (f.endsWith('.js')) copyFileSync(path.join(pkgDir, 'lib', f), path.join(dest, 'lib', f))
+    }
     // type: module —— 否则 .js 会被当成 CommonJS
     writeFileSync(path.join(dest, 'package.json'), JSON.stringify({ type: 'module' }, null, 2), 'utf8')
     return dest

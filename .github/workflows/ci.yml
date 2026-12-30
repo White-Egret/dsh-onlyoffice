@@ -1,0 +1,45 @@
+# dsh-onlyoffice CI —— Windows × Node 22/24 动态门禁（不发布、不需要真实 Document Server）
+#
+# 说明：
+#   · 触发：push 与 pull_request；权限只读（contents: read）；不引用任何 secret / 不引用真实 DS。
+#   · 新动态测试 tests/run.mjs 是单进程 node:test（假 DS / 假保存源都是 127.0.0.1 随机端口的真 HTTP server，离线自给自足）；
+#     旧自检仍由 npm run selftest:all 运行；身份/补丁校验单独再跑一遍让门禁显眼。
+#   · 本仓库没有运行时/开发依赖，package-lock.json 为零依赖锁文件，所以 npm ci 只做校验、无需缓存。
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Windows · Node ${{ matrix.node }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Install (zero dependencies, lockfile check)
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Dynamic tests (single-process node:test)
+        run: node tests/run.mjs
+
+      - name: Legacy selftests
+        run: npm run selftest:all
+
+      - name: Package identity & cordis patch check
+        run: node scripts/selftest-identity.mjs
