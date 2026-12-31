@@ -4,6 +4,12 @@ All notable changes to `dsh-onlyoffice` (formerly `dsh-OnlyOffice`) are recorded
 
 中文版本见下半部分。
 
+## [1.2.3] — 2026-12-31
+
+### Changed
+
+- **Removed the DSH engine upper bound.** `engines.dsh` relaxes from `>=0.2.0 <0.5.0` to `>=0.2.0`, so DSH `0.4.0-rc.2` and all later releases are admitted by the manifest. Version bumped to **1.2.3**; no runtime behavior changed.
+
 ## [1.2.2] — 2026-12-30
 
 ### Fixed
@@ -159,6 +165,12 @@ Two more guards: only an OnlyOffice **this plugin** installed is removed (`insta
 ---
 
 # 更新记录（中文）
+
+## [1.2.3] — 2026-12-31
+
+### 变更
+
+- **取消 DSH 版本上限。** `engines.dsh` 从 `>=0.2.0 <0.5.0` 放宽为 `>=0.2.0`，DSH `0.4.0-rc.2` 及以后版本都不再被清单拒绝。版本号升至 **1.2.3**；运行时行为无变化。
 
 ## [1.2.2] — 2026-12-30
 

@@ -651,7 +651,7 @@ try {
     assert.ok(built.bridge && 'lastCallback' in built.bridge, 'buildStatus().bridge.lastCallback 存在')
     assert.equal(built.bridge.lastCallback.status, 6)
     assert.equal(built.bridge.active, true)
-    assert.equal(built.plugin.version, '1.2.2', '版本为 1.2.2')
+    assert.equal(built.plugin.version, '1.2.3', '版本为 1.2.3')
   })
 
   // ======================= 重启后：lastCallback 与编辑会话都从 settingsDir 恢复 =======================

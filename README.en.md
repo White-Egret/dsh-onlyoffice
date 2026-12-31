@@ -6,6 +6,8 @@ Turns the OnlyOffice capability bridge shipped inside DSH-Desktop into a standal
 
 Changelog: [CHANGELOG.md](./CHANGELOG.md)
 
+> **DSH compatibility**: from 1.2.3, `engines.dsh` is `>=0.2.0` with no upper bound, so later DSH versions are admitted by the manifest; rerun `npm run selftest:all` after upgrading DSH.
+
 > **Provenance**: this plugin was originally the OnlyOffice capability bridge shipped inside [White-Egret/DSH-Desktop](https://github.com/White-Egret/DSH-Desktop) (the Host/Client halves in `src-tauri/resources/office-bridge-bundle` plus the install/uninstall/probe backend in `src-tauri/src/office.rs`). It is now standalone: the installer responsibilities that lived in the desktop app's "Install/Uninstall" dialog (Document Server probing, install, uninstall, cleanup, local.json merge, installer cache) are carried by the plugin itself. The bridge Host/Client and the install flow are adapted from upstream, with thanks.
 
 ## Features
@@ -57,7 +59,7 @@ dsh plugin --profile <name> add github:White-Egret/dsh-OnlyOffice
 ### From a tarball
 
 ```sh
-dsh plugin --profile <name> add ./dsh-onlyoffice-1.2.0.tgz
+dsh plugin --profile <name> add ./dsh-onlyoffice-1.2.3.tgz
 ```
 
 ### From a local directory (development)

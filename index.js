@@ -65,7 +65,7 @@ import { createSnapshot, docIdOf, listSnapshots, pruneAutoSnapshots, restoreSnap
 import { mergeDocsTool, setHeaderFooterTool, splitDocTool } from './lib/office-doc-tools.js'
 
 const PKG_NAME = 'dsh-onlyoffice'
-const PKG_VERSION = '1.2.2'
+const PKG_VERSION = '1.2.3'
 
 const LOG_PREFIX = '[dsh-onlyoffice]'
 /** 文件/编辑器链接有效期：12 小时，够一次工作会话。 */

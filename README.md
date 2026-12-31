@@ -6,6 +6,8 @@ English version: [README.en.md](./README.en.md)
 
 更新记录：[CHANGELOG.md](./CHANGELOG.md)
 
+> **DSH 兼容性**：1.2.3 起 `engines.dsh` 为 `>=0.2.0`（不设上限），后续 DSH 版本不再被清单拒绝；升级 DSH 后请自行重跑 `npm run selftest:all`。
+
 > **溯源**：本插件原为 [White-Egret/DSH-Desktop](https://github.com/White-Egret/DSH-Desktop) 自带的 OnlyOffice 能力桥接（`src-tauri/resources/office-bridge-bundle` 的 Host/Client 半身 + `src-tauri/src/office.rs` 的安装/卸载/探测后端），现独立打包：桌面端「安装/卸载」弹窗里 OnlyOffice 块承担的安装器职责（Document Server 探测 / 安装 / 卸载 / 清扫 / local.json 合并 / 安装包缓存）已搬进插件本体。桥接 Host/Client 与安装流程逐条改写自上游，特此致谢。
 
 ## 功能
@@ -57,7 +59,7 @@ dsh plugin --profile <name> add github:White-Egret/dsh-OnlyOffice
 ### 从 tarball 安装
 
 ```sh
-dsh plugin --profile <name> add ./dsh-onlyoffice-1.2.0.tgz
+dsh plugin --profile <name> add ./dsh-onlyoffice-1.2.3.tgz
 ```
 
 ### 从本地目录安装（开发用）

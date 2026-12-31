@@ -1,6 +1,6 @@
 {
   "name": "dsh-onlyoffice",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "description": "OnlyOffice 文档能力桥接（独立插件版）：十五个 office_* 工具（status / open / convert / read_text / forcesave / generate + 版本快照 / 快照列表 / 回滚 / 加锁 / 解锁 / 锁状态 + 离线页眉页脚 / 合并文档 / 拆分文档）+ 本地文档服务 127.0.0.1:3310 + 右侧栏「文档（OnlyOffice）」页。原为 White-Egret/DSH-Desktop 自带能力，现独立打包；插件内置 OnlyOffice Document Server 一键安装/卸载（可选安装位置、SHA-256 校验、安装包缓存）。",
   "type": "module",
   "main": "index.js",
@@ -24,7 +24,7 @@
     "THIRD-PARTY-NOTICES.md"
   ],
   "engines": {
-    "dsh": ">=0.2.0 <0.5.0"
+    "dsh": ">=0.2.0"
   },
   "dsh": {
     "bundle": {
